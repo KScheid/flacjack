@@ -47,7 +47,7 @@ STREAM_RESUME_ATTEMPTS = max(0, int(os.environ.get("STREAM_RESUME_ATTEMPTS", "5"
 # Seconds without a single byte from upstream before the connection is treated
 # as dead and resumed. Only counts while we are waiting on upstream, so a
 # player that has paused reading (full buffer) never triggers it.
-STREAM_STALL_TIMEOUT = float(os.environ.get("STREAM_STALL_TIMEOUT", "20"))
+STREAM_STALL_TIMEOUT = float(os.environ.get("STREAM_STALL_TIMEOUT", "10"))
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -207,9 +207,199 @@ def _unwrap_payload(data: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+class _BufferedDownload:
+    """
+    Single-flight background downloader with automatic Range resumption.
+    Drains upstream at full speed into a temp file so ExoPlayer's 50s playback
+    buffer pauses never stall the upstream TCP socket and cause Cloudflare drops.
+    """
+
+    def __init__(self, resolver: "StreamResolver", clean_id: str, quality: str, base_headers: Dict[str, str]):
+        self.resolver = resolver
+        self.clean_id = clean_id
+        self.quality = quality
+        self.base_headers = base_headers
+        self.temp_path = os.path.join(prefetcher.cache_dir, f".tmp_proxy_{clean_id}_{uuid.uuid4().hex[:8]}")
+        self.total_bytes: Optional[int] = None
+        self.content_type: str = "audio/flac"
+        self.bytes_written: int = 0
+        self.done: bool = False
+        self.completed_cleanly: bool = False
+        self.error: Optional[str] = None
+        self.ready_event = asyncio.Event()
+        self.condition = asyncio.Condition()
+        self.readers: int = 0
+        self.task: Optional[asyncio.Task] = None
+        self._grace_task: Optional[asyncio.Task] = None
+        self._finalized: bool = False
+
+    def add_reader(self) -> None:
+        self.readers += 1
+        if self._grace_task and not self._grace_task.done():
+            self._grace_task.cancel()
+            self._grace_task = None
+
+    def release_reader(self, active_map: Dict[str, "_BufferedDownload"]) -> None:
+        self.readers = max(0, self.readers - 1)
+        if self.readers == 0:
+            if self.done:
+                self._finalize(active_map)
+            elif self._grace_task is None or self._grace_task.done():
+                self._grace_task = asyncio.create_task(self._grace_cancel(active_map))
+
+    async def _grace_cancel(self, active_map: Dict[str, "_BufferedDownload"]) -> None:
+        try:
+            await asyncio.sleep(6.0)
+            if self.readers == 0 and not self.done:
+                if self.total_bytes and self.bytes_written >= int(self.total_bytes * 0.75):
+                    return
+                if self.task and not self.task.done():
+                    self.task.cancel()
+                active_map.pop(self.clean_id, None)
+        except asyncio.CancelledError:
+            pass
+
+    def _finalize(self, active_map: Dict[str, "_BufferedDownload"]) -> None:
+        if self._finalized:
+            return
+        self._finalized = True
+        active_map.pop(self.clean_id, None)
+        complete = (
+            self.completed_cleanly
+            and self.bytes_written > MIN_AUDIO_BYTES
+            and (self.total_bytes is None or self.bytes_written >= self.total_bytes)
+        )
+        try:
+            with open(self.temp_path, "rb") as _noop:
+                pass
+        except OSError:
+            return
+        # Reuse StreamResolver._finalize_cache_file with a dummy closed handle
+        class _ClosedHandle:
+            def close(self):
+                pass
+        self.resolver._finalize_cache_file(_ClosedHandle(), self.temp_path, self.clean_id, complete)
+
+    async def run(self, active_map: Dict[str, "_BufferedDownload"]) -> None:
+        handle = None
+        current: Optional[httpx.Response] = None
+        source_url = ""
+        skip = 0
+        attempts = 0
+        resumed_at = 0
+
+        try:
+            current, source_url = await self.resolver._open_first_available(
+                self.clean_id, self.quality, dict(self.base_headers)
+            )
+            if current is None:
+                self.error = "All upstream audio sources failed"
+                return
+
+            _, end, total = self.resolver._response_span(current)
+            self.total_bytes = total
+            ct = current.headers.get("Content-Type", "audio/flac")
+            if ct and ct.lower() != "application/octet-stream":
+                self.content_type = ct
+
+            try:
+                handle = open(self.temp_path, "wb")
+            except OSError as e:
+                self.error = f"Cache temp file error: {e}"
+                return
+
+            while True:
+                err: Optional[BaseException] = None
+                try:
+                    async for chunk in current.aiter_bytes(chunk_size=65536):
+                        if skip:
+                            if len(chunk) <= skip:
+                                skip -= len(chunk)
+                                continue
+                            chunk = chunk[skip:]
+                            skip = 0
+                        if not chunk:
+                            continue
+                        if self.bytes_written == 0:
+                            if chunk.startswith(b"fLaC"):
+                                self.content_type = "audio/flac"
+                            elif len(chunk) >= 8 and chunk[4:8] == b"ftyp":
+                                self.content_type = "audio/mp4"
+                        await asyncio.to_thread(handle.write, chunk)
+                        await asyncio.to_thread(handle.flush)
+                        self.bytes_written += len(chunk)
+                        if not self.ready_event.is_set():
+                            self.ready_event.set()
+                        async with self.condition:
+                            self.condition.notify_all()
+                except httpx.HTTPError as e:
+                    err = e
+
+                if self.total_bytes is not None and self.bytes_written >= self.total_bytes:
+                    self.completed_cleanly = True
+                    break
+                if err is None and self.total_bytes is None:
+                    self.completed_cleanly = self.bytes_written > 0
+                    break
+
+                if self.bytes_written - resumed_at >= 256 * 1024:
+                    attempts = 0
+
+                old, current = current, None
+                try:
+                    await old.aclose()
+                except Exception:
+                    pass
+
+                reason: Any = err or "upstream closed early"
+                while current is None:
+                    if attempts >= STREAM_RESUME_ATTEMPTS:
+                        logger.error(
+                            f"[STREAM] Giving up on {self.clean_id} at byte {self.bytes_written}"
+                            f"{f'/{self.total_bytes}' if self.total_bytes else ''} after {attempts} attempts ({reason})"
+                        )
+                        self.error = "Upstream audio interrupted"
+                        return
+                    attempts += 1
+                    logger.warning(
+                        f"[STREAM] Upstream for {self.clean_id} interrupted at byte {self.bytes_written}"
+                        f"{f'/{self.total_bytes}' if self.total_bytes else ''} ({reason!r}); "
+                        f"resuming (attempt {attempts}/{STREAM_RESUME_ATTEMPTS})"
+                    )
+                    await asyncio.sleep(min(0.5 * (2 ** (attempts - 1)), 4.0))
+                    current, source_url, skip = await self.resolver._reopen_at(
+                        self.clean_id, self.quality, self.base_headers, source_url,
+                        self.bytes_written, end, self.total_bytes, refresh=attempts > 1,
+                    )
+                    reason = "re-open failed"
+                resumed_at = self.bytes_written
+                logger.info(f"[STREAM] Resumed {self.clean_id} at byte {self.bytes_written}")
+        except asyncio.CancelledError:
+            self.error = "Cancelled"
+        finally:
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
+            if current is not None:
+                try:
+                    await current.aclose()
+                except Exception:
+                    pass
+            self.done = True
+            self.ready_event.set()
+            async with self.condition:
+                self.condition.notify_all()
+            if self.readers == 0:
+                self._finalize(active_map)
+
+
 class StreamResolver:
     def __init__(self):
         self._stream_client: Optional[httpx.AsyncClient] = None
+        self._stream_client_loop = None
+        self._active_downloads: Dict[str, _BufferedDownload] = {}
         self._background_tasks: Set[asyncio.Task] = set()
 
     async def aclose(self) -> None:
@@ -874,7 +1064,12 @@ class StreamResolver:
     # ── Upstream connections ────────────────────────────────────────────────
 
     def _get_stream_client(self) -> httpx.AsyncClient:
-        if self._stream_client is None or self._stream_client.is_closed:
+        current_loop = asyncio.get_running_loop()
+        if (
+            self._stream_client is None
+            or self._stream_client.is_closed
+            or self._stream_client_loop != current_loop
+        ):
             from app.mirror_manager import VERIFY_TLS
 
             self._stream_client = httpx.AsyncClient(
@@ -885,6 +1080,7 @@ class StreamResolver:
                 timeout=httpx.Timeout(connect=5.0, read=STREAM_STALL_TIMEOUT, write=5.0, pool=30.0),
                 limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
             )
+            self._stream_client_loop = current_loop
         return self._stream_client
 
     @staticmethod
@@ -898,13 +1094,16 @@ class StreamResolver:
         client = self._get_stream_client()
         resp: Optional[httpx.Response] = None
         try:
-            for attempt in range(2):
+            for attempt in range(3):
                 resp = await client.send(client.build_request("GET", url, headers=headers), stream=True)
-                if resp.status_code == 429 and attempt == 0:
-                    logger.warning(f"Audio upstream {url} returned 429, backing off 2.0s...")
+                if resp.status_code == 429 and attempt < 2:
+                    retry_after = resp.headers.get("Retry-After", "")
+                    wait_s = float(retry_after) if retry_after.replace(".", "", 1).isdigit() else (2.0 * (attempt + 1))
+                    wait_s = min(max(wait_s, 1.0), 8.0)
+                    logger.warning(f"Audio upstream {url} returned 429, backing off {wait_s:.1f}s...")
                     await resp.aclose()
                     resp = None
-                    await asyncio.sleep(2.0)
+                    await asyncio.sleep(wait_s)
                     continue
                 break
             if resp is None or resp.status_code not in (200, 206):
@@ -1174,8 +1373,117 @@ class StreamResolver:
             # must not be transparently decompressed on the way through.
             "Accept-Encoding": "identity",
         }
-        forward_headers = dict(base_headers)
         range_header = request.headers.get("range")
+
+        # For GET requests starting at byte 0 (or HEAD without Range, so the
+        # subsequent GET reuses the same single-flight download without a 2nd upstream hit),
+        # use the single-flight buffered downloader.
+        if request.method == "GET" or (request.method == "HEAD" and not range_header):
+            dl = self._active_downloads.get(clean_id)
+            use_buffered = dl is not None and not dl._finalized and not (dl.done and not dl.completed_cleanly)
+            if not use_buffered:
+                req_start = 0
+                if range_header:
+                    m = _RANGE_RE.match(range_header.strip())
+                    if m and m.group(1):
+                        req_start = int(m.group(1))
+                if req_start == 0:
+                    dl = _BufferedDownload(self, clean_id, quality, base_headers)
+                    self._active_downloads[clean_id] = dl
+                    dl.task = asyncio.create_task(dl.run(self._active_downloads))
+                    use_buffered = True
+
+            if use_buffered and dl is not None:
+                dl.add_reader()
+                try:
+                    await dl.ready_event.wait()
+                except Exception:
+                    dl.release_reader(self._active_downloads)
+                    raise
+
+                if dl.error and dl.bytes_written == 0:
+                    dl.release_reader(self._active_downloads)
+                    raise HTTPException(status_code=502, detail=dl.error)
+
+                total_size = dl.total_bytes
+                audio_content_type = dl.content_type
+                ext = ".m4a" if ("mp4" in audio_content_type or "m4a" in audio_content_type or "aac" in audio_content_type) else ".flac"
+                response_headers = {
+                    "Content-Type": audio_content_type,
+                    "Accept-Ranges": "bytes",
+                    "Cache-Control": AUDIO_CACHE_CONTROL,
+                    "X-HiFi-Cache": "MISS",
+                }
+                disposition = self._content_disposition(track_meta, clean_id, ext)
+                if disposition:
+                    response_headers["Content-Disposition"] = disposition
+
+                if request.method == "HEAD":
+                    if total_size is not None:
+                        response_headers["Content-Length"] = str(total_size)
+                    dl.release_reader(self._active_downloads)
+                    return Response(status_code=200, headers=response_headers)
+
+                start = 0
+                end: Optional[int] = None
+                status_code = 200
+                if range_header:
+                    m = _RANGE_RE.match(range_header.strip())
+                    if m:
+                        start = int(m.group(1)) if m.group(1) else 0
+                        if total_size is not None:
+                            if start >= total_size:
+                                dl.release_reader(self._active_downloads)
+                                raise HTTPException(status_code=416, detail="Requested range not satisfiable")
+                            end = min(int(m.group(2)), total_size - 1) if m.group(2) else total_size - 1
+                            response_headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
+                            response_headers["Content-Length"] = str(end - start + 1)
+                            status_code = 206
+                        elif m.group(2):
+                            end = int(m.group(2))
+                            response_headers["Content-Length"] = str(end - start + 1)
+                            status_code = 206
+                        else:
+                            status_code = 206
+                elif total_size is not None:
+                    response_headers["Content-Length"] = str(total_size)
+
+                async def tail_stream() -> AsyncIterator[bytes]:
+                    pos = start
+                    try:
+                        with open(dl.temp_path, "rb") as f:
+                            while True:
+                                if end is not None and pos > end:
+                                    break
+                                if pos >= dl.bytes_written:
+                                    if dl.done:
+                                        break
+                                    async with dl.condition:
+                                        if pos >= dl.bytes_written and not dl.done:
+                                            await dl.condition.wait()
+                                    continue
+                                to_read = 65536
+                                if end is not None:
+                                    to_read = min(to_read, end - pos + 1)
+
+                                def _read_at():
+                                    f.seek(pos)
+                                    return f.read(to_read)
+
+                                chunk = await asyncio.to_thread(_read_at)
+                                if not chunk:
+                                    if dl.done:
+                                        break
+                                    await asyncio.sleep(0.02)
+                                    continue
+                                pos += len(chunk)
+                                yield chunk
+                    finally:
+                        dl.release_reader(self._active_downloads)
+
+                return StreamingResponse(tail_stream(), status_code=status_code, headers=response_headers)
+
+        forward_headers = dict(base_headers)
         if range_header:
             forward_headers["Range"] = range_header
         elif request.method == "HEAD":
