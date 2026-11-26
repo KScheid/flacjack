@@ -249,16 +249,8 @@ def is_lan_request(request: Request) -> bool:
 _LOCAL_HOST_SUFFIXES = (".local", ".lan", ".home.arpa", ".internal", ".ts.net")
 
 
-def _host_is_trusted(request: Request) -> bool:
-    """
-    Blocks DNS rebinding. A malicious web page can point its own domain at your
-    server's LAN IP; the browser then sends LAN-looking requests and lets the page
-    read the answers (including the token in the manifest). Those requests carry
-    the attacker's domain in Host, so LAN-granted access requires a Host that an
-    outsider cannot control: an IP literal, localhost, a single-label name ("nas"),
-    a local-only suffix (.local, .lan, .home.arpa, .internal, .ts.net), or ALLOWED_HOSTS.
-    """
-    host = _first_header_value(request.headers.get("host")).lower()
+def _is_host_allowed(raw_host: str) -> bool:
+    host = raw_host.lower()
     if host.startswith("["):
         return _parse_ip(host) is not None
     name = host.rsplit(":", 1)[0].rstrip(".") if host.count(":") <= 1 else host
@@ -273,13 +265,37 @@ def _host_is_trusted(request: Request) -> bool:
     return name.endswith(_LOCAL_HOST_SUFFIXES)
 
 
+def _host_is_trusted(request: Request) -> bool:
+    """
+    Blocks DNS rebinding. A malicious web page can point its own domain at your
+    server's LAN IP; the browser then sends LAN-looking requests and lets the page
+    read the answers (including the token in the manifest). Those requests carry
+    the attacker's domain in Host (or X-Forwarded-Host via a LAN proxy), so
+    LAN-granted access requires trusted hostnames on both headers.
+    """
+    host = _first_header_value(request.headers.get("host"))
+    if not _is_host_allowed(host):
+        return False
+    xfh = _first_header_value(request.headers.get("x-forwarded-host"))
+    if xfh and not _is_host_allowed(xfh):
+        return False
+    return True
+
+
 def _origin_is_same_site(request: Request) -> bool:
     """CSRF guard for state-changing requests: a foreign page's form/fetch carries its own Origin."""
+    if request.headers.get("sec-fetch-site", "").lower() == "cross-site":
+        return False
     origin = request.headers.get("origin")
     if not origin or origin == "null":
         return origin is None
     origin_host = urlparse(origin).netloc.lower()
-    return origin_host == _first_header_value(request.headers.get("host")).lower()
+    expected_hosts = {
+        _first_header_value(request.headers.get("host")).lower(),
+        _first_header_value(request.headers.get("x-forwarded-host")).lower(),
+    }
+    expected_hosts.discard("")
+    return origin_host in expected_hosts
 
 
 def _has_valid_token_prefix(path: str) -> bool:
@@ -305,6 +321,7 @@ class _RedactTokenFilter(logging.Filter):
 
 
 logging.getLogger("uvicorn.access").addFilter(_RedactTokenFilter())
+logging.getLogger("httpx").addFilter(_RedactTokenFilter())
 
 
 # ── Base URL reconstruction ──────────────────────────────────────────────────

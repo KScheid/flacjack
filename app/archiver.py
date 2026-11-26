@@ -17,7 +17,9 @@ import httpx
 from mutagen.flac import FLAC, Picture
 from mutagen.mp4 import MP4, MP4Cover
 
+from app.mirror_manager import VERIFY_TLS
 from app.models import AddonTrack
+from app.security import is_safe_url_syntax, outbound_hook_mirrors, outbound_hook_public, trusted_mirror_hosts
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +113,7 @@ class FlacArchiver:
     async def _archive_task(self, track: AddonTrack, track_id: str, direct_audio_url: Optional[str] = None):
         """Copies from local audio cache or downloads audio, embeds tags, and organizes to library."""
         from app.prefetcher import prefetcher
+        safe_track_id = re.sub(r"[^A-Za-z0-9_\-]", "", str(track_id or track.id or "")) or uuid.uuid4().hex[:12]
         async with self._semaphore:
             temp_path = None
             try:
@@ -123,32 +126,60 @@ class FlacArchiver:
                 await asyncio.to_thread(os.makedirs, folder_path, exist_ok=True)
 
                 unique_tok = uuid.uuid4().hex[:8]
-                temp_path = os.path.join(folder_path, f".tmp_arch_{track_id}_{unique_tok}")
+                temp_path = os.path.join(folder_path, f".tmp_arch_{safe_track_id}_{unique_tok}")
 
-                # 1. Download artwork first (small payload)
+                # 1. Download artwork first (small payload, capped at 10 MB, SSRF-guarded)
                 cover_bytes: Optional[bytes] = None
                 artwork_url = track.artworkURL or track.albumArtworkURL
 
-                if artwork_url and artwork_url.startswith("http"):
+                if artwork_url and is_safe_url_syntax(artwork_url):
                     try:
-                        async with httpx.AsyncClient(verify=False, follow_redirects=True, timeout=10.0) as client:
-                            cover_resp = await client.get(artwork_url)
-                            if cover_resp.status_code == 200:
-                                cover_bytes = cover_resp.content
+                        async with httpx.AsyncClient(
+                            verify=VERIFY_TLS,
+                            follow_redirects=True,
+                            event_hooks={"request": [outbound_hook_public]},
+                            timeout=10.0,
+                        ) as client:
+                            async with client.stream("GET", artwork_url) as cover_resp:
+                                if cover_resp.status_code == 200:
+                                    buf = bytearray()
+                                    async for chunk in cover_resp.aiter_bytes(chunk_size=32768):
+                                        if len(buf) + len(chunk) > 10 * 1024 * 1024:
+                                            logger.warning("Archiver: Artwork exceeded 10 MB limit, skipping cover.")
+                                            buf.clear()
+                                            break
+                                        buf.extend(chunk)
+                                    if buf:
+                                        cover_bytes = bytes(buf)
                     except Exception as e:
                         logger.warning(f"Archiver: Failed to download cover art: {e}")
 
                 # 2. Acquire audio: Prefer copying directly from local cache!
-                cached_audio = prefetcher.get_cached_track_path(track_id)
+                cached_audio = prefetcher.get_cached_track_path(safe_track_id)
                 if cached_audio and os.path.isfile(cached_audio):
                     logger.info(f"Archiver: Copying '{artist} - {title}' directly from local cache ({cached_audio})")
                     await asyncio.to_thread(shutil.copy2, cached_audio, temp_path)
-                elif direct_audio_url and direct_audio_url.startswith("http") and "/stream/audio/" not in direct_audio_url:
+                elif (
+                    direct_audio_url
+                    and is_safe_url_syntax(direct_audio_url, allowed_hosts=trusted_mirror_hosts())
+                    and "/stream/audio/" not in direct_audio_url
+                ):
                     logger.info(f"Archiver: Downloading audio for '{artist} - {title}' from {direct_audio_url}...")
-                    async with httpx.AsyncClient(verify=False, follow_redirects=True, timeout=60.0) as client:
-                        async with client.stream("GET", direct_audio_url) as resp:
+                    async with httpx.AsyncClient(
+                        verify=VERIFY_TLS,
+                        follow_redirects=True,
+                        event_hooks={"request": [outbound_hook_mirrors]},
+                        timeout=60.0,
+                    ) as client:
+                        async with client.stream(
+                            "GET", direct_audio_url, headers={"Accept-Encoding": "identity"}
+                        ) as resp:
+                            ct = resp.headers.get("Content-Type", "").lower()
                             if resp.status_code not in (200, 206):
                                 logger.warning(f"Archiver: Download failed for {title} (HTTP {resp.status_code})")
+                                return
+                            if ct.startswith("text/") or "html" in ct or "xml" in ct or "json" in ct:
+                                logger.warning(f"Archiver: Skipping non-audio response ({ct}) for {title}")
                                 return
                             with open(temp_path, "wb") as f:
                                 async for chunk in resp.aiter_bytes(chunk_size=65536):
@@ -167,9 +198,13 @@ class FlacArchiver:
                         return f.read(16)
                 header = await asyncio.to_thread(_inspect_header)
                 is_flac = header.startswith(b"fLaC")
-                is_mp4 = b"ftyp" in header
+                is_mp4 = len(header) >= 8 and header[4:8] == b"ftyp"
 
-                ext = ".flac" if is_flac else (".m4a" if is_mp4 else ".flac")
+                if not is_flac and not is_mp4:
+                    logger.warning(f"Archiver: Skipping unrecognized container header for {title}")
+                    return
+
+                ext = ".flac" if is_flac else ".m4a"
                 filename = f"{track_num:02d} - {title}{ext}"
                 final_path = os.path.join(folder_path, filename)
 

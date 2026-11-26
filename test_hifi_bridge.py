@@ -13,8 +13,9 @@ import asyncio
 import json
 import os
 
-# These checks call the unprefixed routes from the TestClient, which counts as LAN.
+# These checks call the unprefixed routes and dashboard from the TestClient, which counts as LAN.
 os.environ.setdefault("ALLOW_LAN_WITHOUT_TOKEN", "true")
+os.environ.setdefault("WEBUI_ENABLED", "true")
 import sys
 import time
 
@@ -22,7 +23,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from fastapi.testclient import TestClient
-from app.main import app
+from app.main import SECRET_TOKEN, app
 from app.mirror_manager import mirror_manager
 from app.stream_resolver import stream_resolver
 from app.database import db
@@ -127,7 +128,7 @@ def run_sync_api_tests(track_id: str):
         assert module_manifest["id"] == "flacjack"
         assert "search" in module_manifest["resources"]
         assert "stream" in module_manifest["resources"]
-        assert module_manifest["baseUrl"] == "http://192.168.1.100:8742"
+        assert module_manifest["baseUrl"] == f"http://192.168.1.100:8742/s/{SECRET_TOKEN}"
         print(" [PASS] /bitchord-module.json output matches BitChord specification.")
 
         # 3. Search endpoint

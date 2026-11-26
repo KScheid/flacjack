@@ -15,11 +15,12 @@ import httpx
 
 from app.database import db
 from app.models import MirrorMetrics, MirrorPoolSummary, MirrorStatus
+from app.security import outbound_hook_mirrors
 
 logger = logging.getLogger(__name__)
 
 INSTANCES_MD_URL = "https://raw.githubusercontent.com/monochrome-music/monochrome/main/INSTANCES.md"
-VERIFY_TLS = os.environ.get("VERIFY_TLS", "false").lower() in ("true", "1", "yes")
+VERIFY_TLS = os.environ.get("VERIFY_TLS", "true").lower() in ("true", "1", "yes")
 MAX_CONCURRENT_UPSTREAM = int(os.environ.get("MAX_CONCURRENT_UPSTREAM", "20"))
 
 FALLBACK_MIRRORS = [
@@ -89,6 +90,7 @@ class MirrorManager:
             self._client = httpx.AsyncClient(
                 verify=VERIFY_TLS,
                 follow_redirects=True,
+                event_hooks={"request": [outbound_hook_mirrors]},
                 headers={"User-Agent": "Mozilla/5.0 (compatible; hifi-bridge/1.0; +https://github.com/monochrome-music)"},
                 timeout=httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=10.0),
                 limits=httpx.Limits(max_keepalive_connections=50, max_connections=100)

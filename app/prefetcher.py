@@ -16,6 +16,7 @@ import httpx
 
 from app.database import db
 from app.models import AddonTrack, QualityTier
+from app.security import outbound_hook_mirrors
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +61,22 @@ class PrefetchManager:
             f"(Max size: {max_cache_gb} GB, Lookahead: {lookahead} tracks, Enabled: {enabled})"
         )
 
+    def _cleanup_orphan_temps(self):
+        """Removes leftover .tmp_* files from previous interrupted runs."""
+        try:
+            if os.path.isdir(self.cache_dir):
+                for entry in os.scandir(self.cache_dir):
+                    if entry.is_file() and entry.name.startswith(".tmp_"):
+                        try:
+                            os.remove(entry.path)
+                        except OSError:
+                            pass
+        except OSError as e:
+            logger.debug(f"[PREFETCH] Temp cleanup note: {e}")
+
     async def start(self):
         """Starts the background prefetch worker."""
+        await asyncio.to_thread(self._cleanup_orphan_temps)
         if not self.enabled:
             logger.info("[PREFETCH] Background prefetching is disabled by config.")
             return
@@ -180,7 +195,7 @@ class PrefetchManager:
         if not self.enabled:
             return
         for tid in track_ids:
-            clean_id = str(tid).replace(".flac", "").strip()
+            clean_id = sanitize_track_id(str(tid))
             if not clean_id or clean_id in self._queued_ids:
                 continue
             if self.get_cached_track_path(clean_id):
@@ -196,7 +211,7 @@ class PrefetchManager:
         """
         if not self.enabled:
             return
-        clean_id = str(current_track_id).replace(".flac", "").strip()
+        clean_id = sanitize_track_id(current_track_id)
 
         # Find recent searches in SQLite to locate this track in order
         upcoming_ids: List[str] = []
@@ -230,6 +245,7 @@ class PrefetchManager:
         self._stream_client = httpx.AsyncClient(
             verify=VERIFY_TLS,
             follow_redirects=True,
+            event_hooks={"request": [outbound_hook_mirrors]},
             timeout=httpx.Timeout(connect=5.0, read=90.0, write=5.0, pool=15.0),
             limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
         )

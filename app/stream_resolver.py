@@ -7,7 +7,6 @@ and serves seamless FLAC audio streaming with HTTP Range support.
 
 import asyncio
 import base64
-import ipaddress
 import json
 import logging
 import os
@@ -15,7 +14,7 @@ import re
 import uuid
 import xml.etree.ElementTree as ET
 from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 import httpx
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
@@ -23,6 +22,7 @@ from fastapi.responses import StreamingResponse
 from app.database import db
 from app.mirror_manager import mirror_manager
 from app.prefetcher import prefetcher
+from app.security import is_safe_url_syntax, outbound_hook_mirrors
 from app.models import (
     AddonSearchResponse,
     AddonStream,
@@ -133,18 +133,7 @@ def _is_audio_url(value: Any) -> bool:
     that point at this machine or the private network, so a malicious mirror
     cannot make the proxy fetch from inside your LAN.
     """
-    if not isinstance(value, str) or not value.startswith(("http://", "https://")):
-        return False
-    host = (urlparse(value).hostname or "").lower().rstrip(".")
-    if not host or host in _NON_AUDIO_HOSTS:
-        return False
-    if host == "localhost" or host.endswith((".localhost", ".local", ".lan", ".internal", ".home.arpa")):
-        return False
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return True
-    return ip.is_global
+    return is_safe_url_syntax(value, blocked_hosts=_NON_AUDIO_HOSTS)
 
 
 def _internal_stream_url(base_url: str, track_id: str, quality: Optional[str] = None) -> str:
@@ -367,9 +356,10 @@ class _BufferedDownload:
                         f"resuming (attempt {attempts}/{STREAM_RESUME_ATTEMPTS})"
                     )
                     await asyncio.sleep(min(0.5 * (2 ** (attempts - 1)), 4.0))
+                    need_refresh = attempts >= 1 if not is_snowflake_id(self.clean_id) else attempts > 1
                     current, source_url, skip = await self.resolver._reopen_at(
                         self.clean_id, self.quality, self.base_headers, source_url,
-                        self.bytes_written, end, self.total_bytes, refresh=attempts > 1,
+                        self.bytes_written, end, self.total_bytes, refresh=need_refresh,
                     )
                     reason = "re-open failed"
                 resumed_at = self.bytes_written
@@ -404,11 +394,18 @@ class StreamResolver:
 
     async def aclose(self) -> None:
         """Cancels background work and closes the upstream audio client."""
+        for dl in list(self._active_downloads.values()):
+            if dl._grace_task and not dl._grace_task.done():
+                dl._grace_task.cancel()
+            if dl.task and not dl.task.done():
+                dl.task.cancel()
+        self._active_downloads.clear()
         for task in list(self._background_tasks):
             task.cancel()
         if self._stream_client is not None and not self._stream_client.is_closed:
             await self._stream_client.aclose()
         self._stream_client = None
+        self._stream_client_loop = None
 
     def _spawn(self, coro) -> None:
         """Fire-and-forget with a strong reference so the task cannot be garbage collected."""
@@ -809,11 +806,14 @@ class StreamResolver:
 
         manifest_b64 = payload.get("manifest")
         manifest_mime = payload.get("manifestMimeType") or ""
-        if not manifest_b64 or not isinstance(manifest_b64, str):
+        if not manifest_b64 or not isinstance(manifest_b64, str) or len(manifest_b64) > 1_400_000:
             return None
 
         try:
-            decoded_text = base64.b64decode(manifest_b64).decode("utf-8", errors="ignore")
+            decoded_bytes = base64.b64decode(manifest_b64)
+            if len(decoded_bytes) > 1_048_576:
+                return None
+            decoded_text = decoded_bytes.decode("utf-8", errors="ignore")
         except Exception as e:
             logger.warning(f"Failed to decode manifest for track {track_id}: {e}")
             return None
@@ -1075,6 +1075,7 @@ class StreamResolver:
             self._stream_client = httpx.AsyncClient(
                 verify=VERIFY_TLS,
                 follow_redirects=True,
+                event_hooks={"request": [outbound_hook_mirrors]},
                 # `read` is the longest gap between two chunks before the
                 # connection counts as stalled and gets resumed.
                 timeout=httpx.Timeout(connect=5.0, read=STREAM_STALL_TIMEOUT, write=5.0, pool=30.0),

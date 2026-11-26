@@ -4,6 +4,7 @@ Lightweight, responsive dark-mode management console with zero external dependen
 Ideal for Unraid Docker WebUI, local management, mirror monitoring, and in-browser testing.
 """
 
+import html
 import json
 from urllib.parse import urlparse
 
@@ -12,11 +13,14 @@ def render_dashboard_html(base_url: str, version: str = "2.0.0") -> str:
     # Search and playback go through the token-prefixed routes, which work
     # whether or not ALLOW_LAN_WITHOUT_TOKEN is on.
     api_prefix = json.dumps(urlparse(base_url).path.rstrip("/"))
+    safe_base_url = html.escape(base_url, quote=True)
+    safe_version = html.escape(version, quote=True)
     return f"""<!DOCTYPE html>
 <html lang="en" class="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' https: data:; media-src 'self' https: blob:; connect-src 'self';">
   <title>FlacJack 🥞 — Lossless Audio Gateway</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🥞</text></svg>">
   <script src="https://cdn.tailwindcss.com"></script>
@@ -58,7 +62,7 @@ def render_dashboard_html(base_url: str, version: str = "2.0.0") -> str:
         <div>
           <div class="flex items-center space-x-2">
             <h1 class="text-lg font-bold tracking-tight text-white">FlacJack</h1>
-            <span class="text-xs font-semibold px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 border border-zinc-700/60">v{version}</span>
+            <span class="text-xs font-semibold px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 border border-zinc-700/60">v{safe_version}</span>
             <span id="status-pill" class="text-xs font-medium px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800/80 flex items-center gap-1">
               <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span> ONLINE
             </span>
@@ -67,7 +71,6 @@ def render_dashboard_html(base_url: str, version: str = "2.0.0") -> str:
         </div>
       </div>
       <div class="flex items-center space-x-3">
-        <a href="/docs" target="_blank" class="text-xs font-medium text-zinc-400 hover:text-white px-3 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 transition">API Docs</a>
         <a href="/health" target="_blank" class="text-xs font-medium text-zinc-400 hover:text-white px-3 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 transition">Health JSON</a>
       </div>
     </div>
@@ -86,7 +89,7 @@ def render_dashboard_html(base_url: str, version: str = "2.0.0") -> str:
           </div>
           <p class="text-sm text-zinc-300">Paste this URL into <strong>BitChord</strong> ➔ <strong>Settings</strong> ➔ <strong>Audio Sources</strong> ➔ <strong>Add Source</strong>:</p>
           <div class="flex items-center gap-2 pt-2">
-            <input id="bitchord-url-input" type="text" readonly value="{base_url}/bitchord-module.json" 
+            <input id="bitchord-url-input" type="text" readonly value="{safe_base_url}/bitchord-module.json" 
               class="w-full md:w-[480px] bg-zinc-950/80 border border-zinc-700/80 text-emerald-400 font-mono text-xs sm:text-sm px-3.5 py-2 rounded-xl focus:outline-none select-all shadow-inner">
             <button onclick="copyBitChordUrl()" id="copy-btn"
               class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-xs sm:text-sm transition flex items-center gap-1.5 shadow-lg shadow-emerald-900/30 whitespace-nowrap">
@@ -120,7 +123,7 @@ def render_dashboard_html(base_url: str, version: str = "2.0.0") -> str:
           <span>💾</span>
         </div>
         <div id="metric-cache-size" class="text-xl font-bold text-white font-mono">-- MB</div>
-        <div id="metric-cache-detail" class="text-[11px] text-emerald-400 font-medium">0 tracks (0% of 5 GB)</div>
+        <div id="metric-cache-detail" class="text-[11px] text-emerald-400 font-medium">0 tracks</div>
       </div>
 
       <div class="glass-card rounded-2xl p-4 space-y-1">
