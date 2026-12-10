@@ -22,6 +22,7 @@ from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
 from app.database import db
+from app.backup_sources import backup_sources
 from app.flac_check import HEAD_BYTES, TAIL_BYTES, check_flac_bytes, check_flac_file
 from app.mirror_manager import mirror_manager
 from app.prefetcher import prefetcher
@@ -156,6 +157,21 @@ def _internal_stream_url(base_url: str, track_id: str, quality: Optional[str] = 
     return url
 
 
+def _quality_chain(quality: str) -> List[str]:
+    """The requested tier followed by the lower tiers to fall back to."""
+    chain = [quality]
+    if quality == QualityTier.HI_RES_LOSSLESS.value:
+        chain.extend([QualityTier.LOSSLESS.value, QualityTier.HIGH.value])
+    elif quality == QualityTier.LOSSLESS.value:
+        chain.append(QualityTier.HIGH.value)
+    return chain
+
+
+# How long a source that sent a cut-off file, or could not be resumed, is
+# skipped for that track.
+BAD_SOURCE_SECONDS = 6 * 3600
+
+
 def _build_stream(
     url: str,
     quality: str,
@@ -220,6 +236,8 @@ class StreamResolver:
         self._source_pins: Dict[str, Tuple[str, int, float]] = {}
         # track_id -> size of the file most recently served for it, from any source.
         self._served_sizes: Dict[str, int] = {}
+        # (track_id, source URL without query) -> time until which it is skipped.
+        self._bad_sources: Dict[Tuple[str, str], float] = {}
 
     async def aclose(self) -> None:
         """Cancels background work and closes the upstream audio client."""
@@ -542,11 +560,7 @@ class StreamResolver:
                     stream_obj.url = ""  # entry written by an older version
                 return stream_obj
 
-        quality_chain = [quality]
-        if quality == QualityTier.HI_RES_LOSSLESS.value:
-            quality_chain.extend([QualityTier.LOSSLESS.value, QualityTier.HIGH.value])
-        elif quality == QualityTier.LOSSLESS.value:
-            quality_chain.append(QualityTier.HIGH.value)
+        quality_chain = _quality_chain(quality)
 
         resolved_stream: Optional[AddonStream] = None
         ttl = CACHE_TTL_STREAM
@@ -975,6 +989,7 @@ class StreamResolver:
         headers: Dict[str, str],
         expected_total: Optional[int] = None,
         pinned_url: str = "",
+        track_meta: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[httpx.Response], str]:
         """
         Tries the source this track was last served from, then the cached sources,
@@ -991,6 +1006,9 @@ class StreamResolver:
             if not url or url in tried:
                 return None
             tried.add(url)
+            if self._is_bad_source(clean_id, url):
+                logger.info(f"[STREAM] {clean_id}: skipping {self._source_key(url)} (sent a broken file recently)")
+                return None
             resp = await self._open_upstream(url, headers)
             if resp is None:
                 return None
@@ -1018,6 +1036,12 @@ class StreamResolver:
             if not refresh and tried:
                 logger.info(f"[STREAM] Cached sources for {clean_id} failed, re-resolving")
 
+        for url in await self._backup_urls(clean_id, quality, track_meta):
+            resp = await attempt(url)
+            if resp is not None:
+                logger.info(f"[BACKUP] Streaming {clean_id} from backup source {self._source_key(url)}")
+                return resp, url
+
         for url in mismatched:
             # Better than failing outright, but the player may still reject it.
             logger.warning(f"[STREAM] {clean_id}: no source matches the file being played; using a different one")
@@ -1025,6 +1049,46 @@ class StreamResolver:
             if resp is not None:
                 return resp, url
         return None, ""
+
+    @staticmethod
+    def _source_key(url: str) -> str:
+        """A source URL without its query string (signed CDN links change every resolve)."""
+        return url.split("?", 1)[0]
+
+    def _mark_bad_source(self, clean_id: str, url: str, why: str) -> None:
+        if not url:
+            return
+        now = time.monotonic()
+        self._bad_sources[(clean_id, self._source_key(url))] = now + BAD_SOURCE_SECONDS
+        if len(self._bad_sources) > 2000:
+            self._bad_sources = {k: v for k, v in self._bad_sources.items() if v > now}
+        hint = " backup sources will be tried next time" if backup_sources.enabled else ""
+        logger.warning(f"[STREAM] {clean_id}: not using {self._source_key(url)} for this track for now ({why});{hint}")
+
+    def _is_bad_source(self, clean_id: str, url: str) -> bool:
+        until = self._bad_sources.get((clean_id, self._source_key(url)))
+        return until is not None and until > time.monotonic()
+
+    async def _backup_urls(
+        self, clean_id: str, quality: str, track_meta: Optional[Dict[str, Any]]
+    ) -> List[str]:
+        """Direct audio URLs for the track from the backup streaming pool."""
+        if not backup_sources.enabled:
+            return []
+        try:
+            if not track_meta and is_snowflake_id(clean_id):
+                # Matching a Monochrome-catalog track needs its title/ISRC.
+                try:
+                    track = await asyncio.wait_for(self.get_track(clean_id), timeout=6.0)
+                except asyncio.TimeoutError:
+                    track = None
+                track_meta = track.model_dump() if track else None
+            return await backup_sources.find_stream_urls(
+                clean_id, quality, track_meta, self._parse_playback_payload, _quality_chain(quality)
+            )
+        except Exception as e:
+            logger.warning(f"[BACKUP] Backup lookup for {clean_id} failed: {e}")
+            return []
 
     def _pin_source(self, clean_id: str, url: str, total: Optional[int]) -> None:
         if not url or total is None:
@@ -1204,6 +1268,7 @@ class StreamResolver:
                             f"[STREAM] Giving up on {clean_id} at byte {position}"
                             f"{f'/{total}' if total else ''} after {attempts} resume attempts ({reason})"
                         )
+                        self._mark_bad_source(clean_id, source_url, "could not be resumed")
                         raise RuntimeError(f"Upstream audio for {clean_id} could not be resumed")
                     attempts += 1
                     logger.warning(
@@ -1223,6 +1288,7 @@ class StreamResolver:
                             completed_cleanly = True
                         else:
                             logger.warning(f"[STREAM] {clean_id}: upstream's file is truncated at byte {position}")
+                            self._mark_bad_source(clean_id, source_url, "its copy is cut short")
                         break
                     reason = "re-open failed"
                 if current is None:
@@ -1314,6 +1380,7 @@ class StreamResolver:
             forward_headers,
             expected_total=served_size if mid_track else None,
             pinned_url=pin[0] if pin else "",
+            track_meta=track_meta,
         )
         if upstream_resp is None:
             logger.warning(f"[STREAM] {request.method} {clean_id} range={range_header or '-'} -> 502 (no source)")

@@ -132,6 +132,29 @@ Self-hosted Python (FastAPI) service that connects the **BitChord** Android musi
 
 ---
 
+## Backup Streaming Sources
+
+If FlacJack's usual sources can't deliver a track, because every mirror fails or a
+mirror keeps sending a cut-off file, it falls back to a second pool of streaming
+servers: the ones Monochrome lists in its `public/instances.json`, refreshed
+every 6 hours, with a bundled copy as a fallback.
+
+- Tracks from Monochrome's own catalog (long numeric IDs) are matched to the same
+  recording by **ISRC**, or by exact title + artist + duration (±3 s). A remix,
+  live version or different song is never substituted.
+- A source that sent a truncated file, or couldn't be resumed, is skipped for
+  that track for 6 hours, so a replay goes straight to a backup.
+- The whole lookup is capped (`BACKUP_LOOKUP_TIMEOUT`, 12 s by default) so an
+  unreachable pool can't stall playback.
+- Turn it off with `BACKUP_STREAMING=false`, or use your own servers with
+  `BACKUP_STREAMING_SOURCES=https://a.example,https://b.example`.
+
+A backup can't take over halfway through a song (a different copy of the file
+has different byte positions), so a song that was cut off mid-play still stops
+that once; the next play uses the backup.
+
+---
+
 ## Security & Remote Access
 
 Every install has its own secret token, and every BitChord route requires it in
@@ -179,6 +202,9 @@ the path (`/s/<TOKEN>/...`). Requests without it get a plain `404`.
 | `WEBUI_ENABLED` | `false` | Enables the dashboard and admin APIs (LAN/Tailscale only). Off by default because the dashboard shows the token. |
 | `ALLOWED_HOSTS` | _(empty)_ | Extra hostnames trusted for LAN access (guards against DNS rebinding). IPs, `localhost`, single-label names and `.local`/`.lan`/`.home.arpa`/`.internal`/`.ts.net` are trusted already. |
 | `CORS_ORIGINS` | _(empty)_ | Browser origins allowed cross-origin access. Not needed for BitChord. |
+| `BACKUP_STREAMING` | `true` | Fall back to Monochrome's streaming servers when the usual sources fail or send a truncated file. |
+| `BACKUP_STREAMING_SOURCES` | _(Monochrome's list)_ | Comma-separated servers to use as backups instead of Monochrome's published list. |
+| `BACKUP_LOOKUP_TIMEOUT` | `12` | Seconds a backup lookup may take before giving up. |
 | `PROXY_STREAMS` | `true` | Serve playback through the proxy, which re-resolves expired upstream links and resumes dropped connections mid-track. `false` hands clients the raw CDN URL. |
 | `STREAM_RESUME_ATTEMPTS` | `5` | Re-open attempts per upstream outage before a stream is abandoned. |
 | `STREAM_STALL_TIMEOUT` | `20` | Seconds without data from upstream before the connection is resumed. |
